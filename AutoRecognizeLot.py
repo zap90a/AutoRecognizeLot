@@ -16,7 +16,7 @@ from tg_bot import CBT
 from FunPayAPI.common.enums import MessageTypes
 
 NAME = "AutoRecognizeLot"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 DESCRIPTION = "Автоответ покупателю по ID лота."
 CREDITS = "@znecsov & @zap90a"
 UUID = "8f7e2a91-3c4b-4d5e-9f6a-7b8c9d0e1f2a"
@@ -28,6 +28,7 @@ log = logging.getLogger("FPC.AutoRecognizeLot")
 LOT_ID_REGEX = r'/lots/offer\?id=(\d+)'
 _lock = threading.Lock()
 _states: dict[int, dict] = {}
+_paid_chats: set[int] = set()
 
 
 def _load() -> dict:
@@ -68,21 +69,45 @@ def _detect_lot_id(cardinal: "Cardinal", chat_id: int) -> str | None:
 def _on_new_message(cardinal: "Cardinal", event) -> None:
     try:
         msg = event.message
+        cid = msg.chat_id
+
+        if msg.type is not None and msg.type != MessageTypes.NON_SYSTEM:
+            _paid_chats.add(cid)
+            log.info(
+                f"[ARL] Системное сообщение в чате #{cid}, тип={msg.type}")
+            return
+
         if msg.author_id in (0, cardinal.account.id) or not msg.text:
             return
-        if msg.type is not None and msg.type != MessageTypes.NON_SYSTEM:
-            return
-        cid = msg.chat_id
+
+        log.info(
+            f"[ARL] Получено сообщение в чате #{cid}, текст: {msg.text[:50]}...")
         with _lock:
             data = _load()
+
+        if cid in _paid_chats:
+            log.info(
+                f"[ARL] Пропуск первого сообщения после оплаты в чате #{cid}")
+            _paid_chats.discard(cid)
+            now = time.time()
+            d2 = _load()
+            d2.setdefault("last_sent", {})[str(cid)] = now
+            _save(d2)
+            return
+        else:
+            log.info(f"[ARL] Чат #{cid} НЕ в _paid_chats={_paid_chats}")
+
         now = time.time()
-        if now - data.get("last_sent", {}).get(str(cid), 0) < data.get("cooldown_sec", 60):
+        last_sent_time = data.get("last_sent", {}).get(str(cid), 0)
+        if now - last_sent_time < data.get("cooldown_sec", 60):
+            log.info(f"[ARL] Кулдаун не истёк для чата #{cid}")
             return
         lot_id = _detect_lot_id(cardinal, cid)
         rule = data["rules"].get(lot_id) if lot_id else None
         text = (rule["response"] if rule and rule.get("enabled", True)
                 else data.get("default_response"))
         if not text:
+            log.info(f"[ARL] Нет текста ответа для чата #{cid}")
             return
         cardinal.send_message(cid, text, msg.chat_name)
         log.info(f"[ARL] Отправлен ответ в чат #{cid}")
@@ -91,10 +116,28 @@ def _on_new_message(cardinal: "Cardinal", event) -> None:
             d2.setdefault("last_sent", {})[str(cid)] = now
             _save(d2)
     except Exception as e:
-        log.error(f"[ARL] Ошибка: {e}")
+        log.error(f"[ARL] Ошибка: {e}", exc_info=True)
 
 
 BIND_TO_NEW_MESSAGE = [_on_new_message]
+
+
+def _on_new_order(cardinal: "Cardinal", event) -> None:
+    try:
+        order = event.order
+        chat_id = order.chat_id if hasattr(order, 'chat_id') else None
+        log.info(f"[ARL] _on_new_order: order={order}, chat_id={chat_id}")
+        if chat_id:
+            _paid_chats.add(chat_id)
+            log.info(
+                f"[ARL] Зафиксирована оплата в чате #{chat_id}, _paid_chats={_paid_chats}")
+        else:
+            log.warning(f"[ARL] Не удалось получить chat_id из заказа")
+    except Exception as e:
+        log.error(f"[ARL] Ошибка в _on_new_order: {e}", exc_info=True)
+
+
+BIND_TO_NEW_ORDER = [_on_new_order]
 
 
 def _kb_main() -> InlineKeyboardMarkup:
